@@ -1,6 +1,6 @@
 /* BURGER LAB for iPhone (PWA): menu, cart, local requests sent by SMS / WhatsApp to the restaurant number. */
-import { addToCart, buildOrder, cartTotals, loadState, normalizePhone, orderNumber, orderTextForSharing, saveState } from './model.js';
-import { READY_BOARD_URL, mergeStatusResults, statusLabel, syncOrderStatuses } from './order-status.js';
+import { addToCart, applyPriceOverrides, buildOrder, cartTotals, loadState, normalizePhone, orderNumber, orderTextForSharing, samePrices, sanitizePriceOverrides, saveState } from './model.js';
+import { READY_BOARD_URL, fetchPrices, mergeStatusResults, statusLabel, syncOrderStatuses } from './order-status.js';
 
 const main = document.getElementById('main');
 const sheet = document.getElementById('sheet');
@@ -25,6 +25,33 @@ const state = {
   form: { name: '', phone: '', address: '', comment: '', delivery: false, payment: 'card', consent: false }, formError: '', pendingSend: null,
 };
 const orderSync = { timer: null, controller: null, run: 0, busy: false, errors: new Set() };
+/* Staff can change prices on the server; the bundled menu is the fallback. */
+const PRICES_KEY = 'burgerlab-prices-v1';
+const priceSync = { base: [], applied: {}, pending: null, checkedAt: 0, busy: false };
+function cachedPrices() {
+  try { return sanitizePriceOverrides(JSON.parse(storage.getItem(PRICES_KEY) || '{}'), priceSync.base); }
+  catch { return {}; }
+}
+function usePrices(prices) {
+  priceSync.applied = prices;
+  priceSync.pending = null;
+  state.catalog = applyPriceOverrides(priceSync.base, prices);
+}
+async function refreshPrices() {
+  if (priceSync.busy || !priceSync.base.length || navigator.onLine === false || Date.now() - priceSync.checkedAt < 60000) return;
+  priceSync.busy = true;
+  try {
+    const prices = sanitizePriceOverrides(await fetchPrices(), priceSync.base);
+    priceSync.checkedAt = Date.now();
+    if (samePrices(prices, priceSync.pending || priceSync.applied)) return;
+    try { storage.setItem(PRICES_KEY, JSON.stringify(prices)); } catch { /* memory only */ }
+    // Never rebuild the order form while the customer is filling it in.
+    if (currentRoute() === 'cart') { priceSync.pending = prices; return; }
+    usePrices(prices);
+    render();
+  } catch { /* offline or blocked: keep the last known prices */ }
+  finally { priceSync.busy = false; }
+}
 
 /* ---------- helpers ---------- */
 function el(tag, attrs = {}, ...children) {
@@ -478,7 +505,7 @@ function aboutPage() {
     el('h2', { class: 'mt', text: 'О ваших данных' }),
     el('p', { text: 'Корзина и последние 30 заявок хранятся только на этом телефоне. Автоматической отправки нет: заявка уходит, только когда вы отправите её по SMS или в WhatsApp. Историю можно удалить на вкладке «Заявки».' }),
     STANDALONE ? null : el('button', { class: 'button mt', onclick: showInstall }, 'Установить на iPhone'),
-    el('p', { class: 'footnote', text: `${b.name || 'BURGER LAB'} · веб-приложение 1.0` }))];
+    el('p', { class: 'footnote', text: `${b.name || 'BURGER LAB'} · веб-приложение 1.2` }))];
 }
 
 /* ---------- routing ---------- */
@@ -499,6 +526,7 @@ function render() {
 window.addEventListener('hashchange', () => {
   state.formError = '';
   if (sheet.open) sheet.close();
+  if (priceSync.pending) usePrices(priceSync.pending);
   render();
   if (state.pendingSend) {
     showSend(state.pendingSend);
@@ -521,6 +549,8 @@ window.addEventListener('offline', connectivity);
 window.addEventListener('online', () => updateOrderPolling());
 window.addEventListener('offline', () => updateOrderPolling(false));
 document.addEventListener('visibilitychange', () => updateOrderPolling());
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshPrices(); });
+window.addEventListener('online', () => refreshPrices());
 
 async function start() {
   try {
@@ -529,12 +559,14 @@ async function start() {
         if (!response.ok) throw new Error(`${name}.json: ${response.status}`);
         return response.json();
       })));
-    state.catalog = Array.isArray(menu) ? menu : [];
+    priceSync.base = Array.isArray(menu) ? menu : [];
+    usePrices(cachedPrices());
     state.business = business && typeof business === 'object' ? business : {};
     Object.assign(state, loadState(storage, state.catalog));
     connectivity();
     render();
     updateOrderPolling();
+    refreshPrices();
   } catch {
     main.replaceChildren(el('div', { class: 'empty' }, el('h2', { text: 'Меню не загрузилось' }),
       el('p', { text: 'Проверьте интернет и откройте приложение ещё раз.' }),
