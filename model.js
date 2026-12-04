@@ -264,3 +264,27 @@ export function saveState(storage, state) {
     return false;
   }
 }
+
+/** Prices changed by staff on the server: only valid prices for dishes of the bundled menu. */
+export const PRICE_LIMITS = Object.freeze({ min: 1, max: 100000 });
+export function sanitizePriceOverrides(raw, catalog) {
+  const result = {};
+  if (!isObject(raw) || !Array.isArray(catalog) || Object.keys(raw).length > 500) return result;
+  for (const item of catalog) {
+    if (!isObject(item) || typeof item.id !== 'string' || !Object.prototype.hasOwnProperty.call(raw, item.id)) continue;
+    const price = raw[item.id];
+    if (Number.isSafeInteger(price) && price >= PRICE_LIMITS.min && price <= PRICE_LIMITS.max && price !== item.priceRubles) result[item.id] = price;
+  }
+  return result;
+}
+
+/** A new catalog with staff prices; the bundled catalog objects are never modified. */
+export function applyPriceOverrides(catalog, prices) {
+  return catalog.map(item => (isObject(prices) && Object.prototype.hasOwnProperty.call(prices, item.id)
+    ? { ...item, priceRubles: prices[item.id] } : item));
+}
+
+export const samePrices = (a, b) => {
+  const left = Object.entries(a || {}), right = b || {};
+  return left.length === Object.keys(right).length && left.every(([id, price]) => right[id] === price);
+};
