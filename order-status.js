@@ -83,3 +83,24 @@ export function statusLabel(tracking) {
     cancelled: 'Отменён рестораном',
   })[tracking.status] || 'Статус не подтверждён';
 }
+
+/** Staff price changes. The request carries no customer data. */
+export async function fetchPrices({ fetchImpl = globalThis.fetch, timeoutMs = 8000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(new URL('/api/prices', ORDER_SERVICE_URL).href, {
+      method: 'GET', credentials: 'omit', mode: 'cors', cache: 'no-store', redirect: 'error',
+      headers: { Accept: 'application/json' }, signal: controller.signal,
+    });
+    if (response.status !== 200) throw new Error('Сервис цен временно недоступен.');
+    const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (type !== 'application/json') throw new Error('Некорректный ответ сервиса цен.');
+    const payload = await response.json();
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !payload.prices
+      || typeof payload.prices !== 'object' || Array.isArray(payload.prices)) throw new Error('Некорректный ответ сервиса цен.');
+    return payload.prices;
+  } finally {
+    clearTimeout(timer);
+  }
+}
