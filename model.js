@@ -288,3 +288,32 @@ export const samePrices = (a, b) => {
   const left = Object.entries(a || {}), right = b || {};
   return left.length === Object.keys(right).length && left.every(([id, price]) => right[id] === price);
 };
+
+/**
+ * The menu edited by staff on the server. Each dish is re-validated; photos are either crops of
+ * the bundled menu pages or uploaded photos ("remote:" + id). Returns null to keep the current menu.
+ */
+export function sanitizeRemoteMenu(items, bundled) {
+  if (!Array.isArray(items) || !items.length || items.length > 800 || !Array.isArray(bundled)) return null;
+  const bundledArt = new Set(bundled.map(item => item?.art).filter(art => typeof art === 'string' && art));
+  const seen = new Set();
+  const text = (value, min, max) => typeof value === 'string' && value.trim().length >= min && value.length <= max;
+  const result = [];
+  for (const item of items) {
+    if (!isObject(item) || typeof item.id !== 'string' || !/^[a-z0-9_]{1,64}$/.test(item.id) || seen.has(item.id)) continue;
+    if (!text(item.name, 1, 120) || !text(item.category, 0, 60) || !text(item.description ?? '', 0, 4000)) continue;
+    if (!Number.isSafeInteger(item.priceRubles) || item.priceRubles < 0 || item.priceRubles > PRICE_LIMITS.max) continue;
+    let art = typeof item.art === 'string' ? item.art : '';
+    if (art && !/^remote:[a-f0-9]{32}$/.test(art) && !bundledArt.has(art)) art = '';
+    const dish = { id: item.id, name: item.name.trim(), category: item.category.trim(), description: item.description ?? '', art,
+      badge: typeof item.badge === 'string' && item.badge.length <= 40 ? item.badge : '', priceRubles: item.priceRubles };
+    for (const field of ['weightGrams', 'volumeMl', 'pieceCount', 'diameterCm']) {
+      if (Number.isSafeInteger(item[field]) && item[field] > 0 && item[field] <= 100000) dish[field] = item[field];
+    }
+    seen.add(item.id);
+    result.push(dish);
+  }
+  return result.length ? result : null;
+}
+
+export const remotePhotoUrl = art => /^remote:[a-f0-9]{32}$/.test(art || '') ? `${ORDER_SERVICE_URL}/api/menu/images/${art.slice(7)}.jpg` : null;
