@@ -104,3 +104,23 @@ export async function fetchPrices({ fetchImpl = globalThis.fetch, timeoutMs = 80
     clearTimeout(timer);
   }
 }
+
+/** The menu edited by staff. The request carries no customer data. */
+export async function fetchMenu({ fetchImpl = globalThis.fetch, timeoutMs = 10000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(new URL('/api/menu', ORDER_SERVICE_URL).href, {
+      method: 'GET', credentials: 'omit', mode: 'cors', cache: 'no-store', redirect: 'error',
+      headers: { Accept: 'application/json' }, signal: controller.signal,
+    });
+    if (response.status !== 200) throw new Error('Сервис меню временно недоступен.');
+    const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (type !== 'application/json') throw new Error('Некорректный ответ сервиса меню.');
+    const payload = await response.json();
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) throw new Error('Некорректный ответ сервиса меню.');
+    return payload.items;
+  } finally {
+    clearTimeout(timer);
+  }
+}
