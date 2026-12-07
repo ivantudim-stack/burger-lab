@@ -1,6 +1,6 @@
 /* BURGER LAB for iPhone (PWA): menu, cart, local requests sent by SMS / WhatsApp to the restaurant number. */
-import { addToCart, applyPriceOverrides, buildOrder, cartTotals, loadState, normalizePhone, orderNumber, orderTextForSharing, samePrices, sanitizePriceOverrides, saveState } from './model.js';
-import { READY_BOARD_URL, fetchPrices, mergeStatusResults, statusLabel, syncOrderStatuses } from './order-status.js';
+import { addToCart, buildOrder, cartTotals, loadState, normalizeCart, normalizePhone, orderNumber, orderTextForSharing, remotePhotoUrl, sanitizeRemoteMenu, saveState } from './model.js';
+import { READY_BOARD_URL, fetchMenu, mergeStatusResults, statusLabel, syncOrderStatuses } from './order-status.js';
 
 const main = document.getElementById('main');
 const sheet = document.getElementById('sheet');
@@ -25,32 +25,40 @@ const state = {
   form: { name: '', phone: '', address: '', comment: '', delivery: false, payment: 'card', consent: false }, formError: '', pendingSend: null,
 };
 const orderSync = { timer: null, controller: null, run: 0, busy: false, errors: new Set() };
-/* Staff can change prices on the server; the bundled menu is the fallback. */
-const PRICES_KEY = 'burgerlab-prices-v1';
-const priceSync = { base: [], applied: {}, pending: null, checkedAt: 0, busy: false };
-function cachedPrices() {
-  try { return sanitizePriceOverrides(JSON.parse(storage.getItem(PRICES_KEY) || '{}'), priceSync.base); }
-  catch { return {}; }
-}
-function usePrices(prices) {
-  priceSync.applied = prices;
-  priceSync.pending = null;
-  state.catalog = applyPriceOverrides(priceSync.base, prices);
-}
-async function refreshPrices() {
-  if (priceSync.busy || !priceSync.base.length || navigator.onLine === false || Date.now() - priceSync.checkedAt < 60000) return;
-  priceSync.busy = true;
+/* Staff edit the menu on the server (dishes, prices, photos); the bundled menu is the fallback. */
+const MENU_KEY = 'burgerlab-menu-v1';
+const menuSync = { base: [], appliedJson: '', pending: null, pendingJson: '', checkedAt: 0, busy: false };
+function cachedMenu() {
   try {
-    const prices = sanitizePriceOverrides(await fetchPrices(), priceSync.base);
-    priceSync.checkedAt = Date.now();
-    if (samePrices(prices, priceSync.pending || priceSync.applied)) return;
-    try { storage.setItem(PRICES_KEY, JSON.stringify(prices)); } catch { /* memory only */ }
+    const json = storage.getItem(MENU_KEY) || '';
+    const menu = json ? sanitizeRemoteMenu(JSON.parse(json), menuSync.base) : null;
+    return menu ? { menu, json } : null;
+  } catch { return null; }
+}
+function useMenu(menu, json) {
+  state.catalog = menu;
+  menuSync.appliedJson = json;
+  menuSync.pending = null;
+  menuSync.pendingJson = '';
+  state.cart = normalizeCart(state.catalog, state.cart);
+}
+async function refreshMenu() {
+  if (menuSync.busy || !menuSync.base.length || navigator.onLine === false || Date.now() - menuSync.checkedAt < 60000) return;
+  menuSync.busy = true;
+  try {
+    const items = await fetchMenu();
+    menuSync.checkedAt = Date.now();
+    const menu = sanitizeRemoteMenu(items, menuSync.base);
+    const json = JSON.stringify(items);
+    if (!menu || json === (menuSync.pendingJson || menuSync.appliedJson)) return;
+    try { storage.setItem(MENU_KEY, json); storage.removeItem?.('burgerlab-prices-v1'); } catch { /* memory only */ }
     // Never rebuild the order form while the customer is filling it in.
-    if (currentRoute() === 'cart') { priceSync.pending = prices; return; }
-    usePrices(prices);
+    if (currentRoute() === 'cart') { menuSync.pending = menu; menuSync.pendingJson = json; return; }
+    useMenu(menu, json);
+    persist();
     render();
-  } catch { /* offline or blocked: keep the last known prices */ }
-  finally { priceSync.busy = false; }
+  } catch { /* offline or blocked: keep the last known menu */ }
+  finally { menuSync.busy = false; }
 }
 
 /* ---------- helpers ---------- */
@@ -112,6 +120,14 @@ function loadImage(src) {
 }
 function art(item, className) {
   const box = el('div', { class: className });
+  const photo = remotePhotoUrl(item.art);
+  if (photo) {
+    // A photo uploaded by staff, served by the order service.
+    const fit = className === 'detail-art' ? 'contain' : 'cover';
+    box.append(el('img', { src: photo, alt: `Фото: ${item.name}`, loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer',
+      style: `width:100%;height:100%;object-fit:${fit};display:block` }));
+    return box;
+  }
   const [path, rect] = String(item.art || '').split('#');
   if (!rect) {
     box.append(el('div', { class: 'food-illustration', 'aria-hidden': 'true', text: ILLUSTRATIONS[path] || '🍔' }));
@@ -505,7 +521,7 @@ function aboutPage() {
     el('h2', { class: 'mt', text: 'О ваших данных' }),
     el('p', { text: 'Корзина и последние 30 заявок хранятся только на этом телефоне. Автоматической отправки нет: заявка уходит, только когда вы отправите её по SMS или в WhatsApp. Историю можно удалить на вкладке «Заявки».' }),
     STANDALONE ? null : el('button', { class: 'button mt', onclick: showInstall }, 'Установить на iPhone'),
-    el('p', { class: 'footnote', text: `${b.name || 'BURGER LAB'} · веб-приложение 1.2` }))];
+    el('p', { class: 'footnote', text: `${b.name || 'BURGER LAB'} · веб-приложение 1.3` }))];
 }
 
 /* ---------- routing ---------- */
@@ -526,7 +542,7 @@ function render() {
 window.addEventListener('hashchange', () => {
   state.formError = '';
   if (sheet.open) sheet.close();
-  if (priceSync.pending) usePrices(priceSync.pending);
+  if (menuSync.pending) { useMenu(menuSync.pending, menuSync.pendingJson); persist(); }
   render();
   if (state.pendingSend) {
     showSend(state.pendingSend);
@@ -549,8 +565,8 @@ window.addEventListener('offline', connectivity);
 window.addEventListener('online', () => updateOrderPolling());
 window.addEventListener('offline', () => updateOrderPolling(false));
 document.addEventListener('visibilitychange', () => updateOrderPolling());
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshPrices(); });
-window.addEventListener('online', () => refreshPrices());
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshMenu(); });
+window.addEventListener('online', () => refreshMenu());
 
 async function start() {
   try {
@@ -559,14 +575,16 @@ async function start() {
         if (!response.ok) throw new Error(`${name}.json: ${response.status}`);
         return response.json();
       })));
-    priceSync.base = Array.isArray(menu) ? menu : [];
-    usePrices(cachedPrices());
+    menuSync.base = Array.isArray(menu) ? menu : [];
+    const cached = cachedMenu();
+    state.catalog = cached ? cached.menu : menuSync.base;
+    menuSync.appliedJson = cached ? cached.json : '';
     state.business = business && typeof business === 'object' ? business : {};
     Object.assign(state, loadState(storage, state.catalog));
     connectivity();
     render();
     updateOrderPolling();
-    refreshPrices();
+    refreshMenu();
   } catch {
     main.replaceChildren(el('div', { class: 'empty' }, el('h2', { text: 'Меню не загрузилось' }),
       el('p', { text: 'Проверьте интернет и откройте приложение ещё раз.' }),
